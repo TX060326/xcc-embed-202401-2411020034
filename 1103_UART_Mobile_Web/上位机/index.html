@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>嵌入式环境监测 · 手机网页</title>
+<style>
+  :root{
+    --bg:#070b16; --panel:rgba(20,32,58,.72); --line:rgba(120,170,255,.18);
+    --cyan:#39e6ff; --green:#5ef2a4; --amber:#ffc857; --red:#ff6b7a; --txt:#e8f2ff; --muted:#8fa6c8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:
+    radial-gradient(900px 600px at 15% -10%,rgba(38,110,220,.25),transparent 60%),
+    radial-gradient(700px 500px at 100% 0,rgba(0,200,190,.16),transparent 55%),
+    var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;}
+  .wrap{max-width:560px;margin:0 auto;padding:22px 16px 40px}
+  header{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}
+  h1{font-size:19px;margin:0;letter-spacing:.5px}
+  .badge{font-size:12px;padding:5px 10px;border-radius:999px;border:1px solid var(--line);background:rgba(10,20,40,.6);color:var(--muted)}
+  .status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--muted)}
+  .ok .status-dot{background:var(--green);box-shadow:0 0 10px var(--green)}
+  .stale .status-dot{background:var(--amber)} .err .status-dot,.disc .status-dot{background:var(--red)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:18px;margin-bottom:16px;backdrop-filter:blur(10px)}
+  .metrics{display:flex;gap:14px}
+  .metric{flex:1;text-align:center;padding:6px 0}
+  .metric .label{font-size:12px;color:var(--muted);letter-spacing:2px}
+  .metric .value{font-size:46px;font-weight:700;line-height:1.15;margin:6px 0;font-variant-numeric:tabular-nums}
+  .metric .unit{font-size:15px;color:var(--muted);font-weight:400}
+  .temp .value{color:var(--cyan)} .humi .value{color:var(--green)}
+  .updated{font-size:12px;color:var(--muted);text-align:center;margin-top:8px}
+  .row{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:var(--muted);margin-top:8px}
+  .row b{color:var(--txt);font-weight:600}
+  .chart-title{font-size:13px;color:var(--muted);margin-bottom:8px;display:flex;justify-content:space-between}
+  canvas{width:100%;height:150px;display:block}
+  button{width:100%;padding:14px;border:0;border-radius:12px;background:linear-gradient(135deg,#2aa8ff,#39e6ff);color:#04223a;font-size:16px;font-weight:700;cursor:pointer;transition:.15s}
+  button:active{transform:scale(.98)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .hint{font-size:11px;color:var(--muted);margin-top:8px;line-height:1.6}
+  .time-res{font-size:12px;margin-top:8px;min-height:16px;color:var(--muted)}
+  .ok-t{color:var(--green)} .fail-t{color:var(--red)} .queued-t{color:var(--amber)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🌡 嵌入式环境监测</h1>
+    <div class="badge" id="badge"><span class="status-dot"></span><span id="statusText">连接中…</span></div>
+  </header>
+
+  <div class="card">
+    <div class="metrics">
+      <div class="metric temp"><div class="label">温度 TEMP</div><div class="value"><span id="temp">--</span><span class="unit">℃</span></div></div>
+      <div class="metric humi"><div class="label">湿度 HUMI</div><div class="value"><span id="humi">--</span><span class="unit">%</span></div></div>
+    </div>
+    <div class="updated" id="updated">等待有效样本…</div>
+  </div>
+
+  <div class="card">
+    <div class="chart-title"><span>近期趋势</span><span id="historyCount">0 个样本</span></div>
+    <canvas id="chart" width="520" height="300"></canvas>
+  </div>
+
+  <div class="card">
+    <div class="row"><span>设备软件时钟</span><b id="devClock">--</b></div>
+    <div class="row"><span>累计接收计数</span><b id="counter">0</b></div>
+    <div class="row"><span>最近消息</span><b id="lastLine">--</b></div>
+  </div>
+
+  <div class="card">
+    <button id="btnTime" onclick="requestTime()">⏰ 用电脑时间校时</button>
+    <div class="time-res" id="timeRes"></div>
+    <div class="hint">点击后上位机下发 TIME 命令；HTTP 202 仅表示请求已排队，须收到设备 <b>TIME,OK</b> 才表示校时成功。</div>
+  </div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+let pollTimer=null;
+const statusMap={
+  ok:['ok','数据正常'], stale:['stale','数据过期'], sensor_error:['err','传感器异常'],
+  disconnected:['disc','设备断开']
+};
+async function refresh(){
+  try{
+    const r=await fetch('/api/state',{cache:'no-store'});
+    const s=await r.json();
+    const [cls,text]=statusMap[s.status]||['','未知'];
+    $('badge').className='badge '+cls; $('statusText').textContent=text;
+    $('temp').textContent=s.temp==null?'--':Number(s.temp).toFixed(1);
+    $('humi').textContent=s.humidity==null?'--':Number(s.humidity).toFixed(1);
+    $('updated').textContent=s.sample_time?('接收时间 '+s.sample_time):'等待有效样本…';
+    $('devClock').textContent=s.device_time||'--';
+    $('counter').textContent=s.counter||0;
+    $('lastLine').textContent=s.last_line||'--';
+    $('historyCount').textContent=(s.history?s.history.length:0)+' 个样本';
+    drawChart(s.history||[]);
+    const tr=s.time_request;
+    if(tr){
+      const c=tr.status==='ok'?'ok-t':tr.status==='fail'?'fail-t':'queued-t';
+      $('timeRes').className='time-res '+c;
+      $('timeRes').textContent=tr.status==='ok'?('✓ 校时成功 '+tr.at):tr.status==='fail'?('✗ 校时失败: '+tr.detail):('已排队 '+tr.at+'，等待设备确认…');
+      $('btnTime').disabled=(tr.status==='queued');
+    }
+  }catch(e){ $('statusText').textContent='服务不可用'; }
+}
+function drawChart(hist){
+  const cv=$('chart'),ctx=cv.getContext('2d'),W=cv.width,H=cv.height;
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(120,170,255,.12)';ctx.lineWidth=1;
+  for(let i=1;i<4;i++){ctx.beginPath();ctx.moveTo(0,H*i/4);ctx.lineTo(W,H*i/4);ctx.stroke();}
+  if(hist.length<2)return;
+  const data=hist.slice(-60);
+  function plot(key,color,min,max){
+    ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=2;
+    data.forEach((p,i)=>{
+      const x=i/(data.length-1)*W;
+      const y=H-((p[key]-min)/(max-min))*H;
+      i?ctx.lineTo(x,y):ctx.moveTo(x,y);
+    });
+    ctx.stroke();
+  }
+  plot('temp','#39e6ff',0,50);
+  plot('humidity','#5ef2a4',0,100);
+}
+async function requestTime(){
+  $('btnTime').disabled=true;
+  $('timeRes').className='time-res queued-t';$('timeRes').textContent='正在下发校时命令…';
+  try{ await fetch('/api/time',{method:'POST'}); }catch(e){ $('timeRes').textContent='请求失败: '+e; }
+  setTimeout(refresh,300);
+}
+refresh(); pollTimer=setInterval(refresh,1000);
+</script>
+</body>
+</html>
